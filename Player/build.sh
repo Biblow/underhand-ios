@@ -5,7 +5,7 @@ here="$(cd "$(dirname "$0")" && pwd)"
 project="$(dirname "$here")"
 apk="${1:?Specify the path to your Underhand 1.0 APK}"
 team="${DEVELOPMENT_TEAM:?Set DEVELOPMENT_TEAM to your Apple development team ID}"
-bundle_id="${PRODUCT_BUNDLE_IDENTIFIER:-com.aaronbiblow.underhand.player}"
+bundle_id="${PRODUCT_BUNDLE_IDENTIFIER:?Set PRODUCT_BUNDLE_IDENTIFIER to your own unique bundle identifier}"
 destination="${IOS_DESTINATION:-generic/platform=iOS}"
 work="$(mktemp -d -t underhand-build)"
 echo "Build directory: $work"
@@ -14,6 +14,10 @@ verify() {
     actual="$(shasum -a 256 "$file" | awk '{print $1}')"
     [[ "$expected" == "$actual" ]] || { echo "Digest mismatch: $file" >&2; exit 1; }
 }
+if [[ ! -f "$apk" ]]; then
+    echo "APK file not found: $apk" >&2
+    exit 1
+fi
 verify ab00129c971245fe9c1a91cb7c14edca4d519287fba01887e2b7d6975fbe6e83 "$apk"
 git clone --quiet --depth 1 --branch 3.5.1 https://github.com/Leviidev/Husk.git "$work/Husk"
 [[ "$(git -C "$work/Husk" rev-parse HEAD)" == 9d2678f248852c60f4eb33dcdf15287668744dcb ]]
