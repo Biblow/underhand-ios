@@ -1,0 +1,90 @@
+diff --git a/src/translation-layer-next/husk-tl-ld.c b/src/translation-layer-next/husk-tl-ld.c
+index 0d44681..b94eca6 100644
+--- a/src/translation-layer-next/husk-tl-ld.c
++++ b/src/translation-layer-next/husk-tl-ld.c
+@@ -102,6 +102,7 @@ struct tl_lib {
+ 
+     struct { uint64_t start, end; } code[16];   /* executable sections, as vaddrs: the only places instructions are patched */
+     int ncode;
++    uint64_t ro_lo, ro_hi; /* Immutable constants stay at their linked distance from code. */
+     /* A Go library (Go's build info is in it): every non-executable page is reached through the writable view, read-only data
+      * too, because Go compares data addresses from both kinds of page ("methodValueCallFrameObjs is not in a module" when the
+      * writable view lies below the executable one). C code is left as it was: it can compute jump targets from tables in
+@@ -1604,7 +1605,8 @@ static void patch_image(tl_lib *L, size_t *n_tpidr, size_t *n_adrp, size_t *n_ad
+                 if (tp >= (uintptr_t)L->rx && tp < (uintptr_t)L->rx + L->npages * PAGE) {
+                     size_t tpg = (tp - (uintptr_t)L->rx) / PAGE;
+                     uint64_t tv = (uint64_t)(tp - (uintptr_t)L->rx) + L->base_vaddr;
+-                    if ((data_page(L, tpg) || writable_range(L, tv, tv + 0x1000) || (mixed_page(L, tpg) && !in_code(L, tv)))
++                    if (!(L->ro_hi && tv >= L->ro_lo && tv < L->ro_hi)
++                        && (data_page(L, tpg) || writable_range(L, tv, tv + 0x1000) || (mixed_page(L, tpg) && !in_code(L, tv)))
+                         && !adrp_targets_code(L, w, i, nwords, insn & 0x1Fu, tp)) {
+                         w[i] = encode_adrp(insn & 0x1Fu, pc, data_view(L, (const void *)tp));
+                         (*n_adrp)++;
+@@ -1777,6 +1779,7 @@ static bool redirect_data(const tl_lib *L, uint64_t vaddr)
+     uint64_t off = vaddr - L->base_vaddr;
+     size_t page = (size_t)(off / PAGE);
+     if (page >= L->npages) return false;
++    if (L->ro_hi && vaddr >= L->ro_lo && vaddr < L->ro_hi) return false;
+     if (in_code(L, vaddr)) return false;
+     if (mixed_page(L, page)) return true;
+     return data_page(L, page) || writable_vaddr(L, vaddr);
+@@ -2638,6 +2641,17 @@ static tl_lib *map_library(const char *name, uint8_t *file, size_t flen)
+     }
+     for (int r = 0; r < ncode; r++) { L->code[r].start = code[r].vaddr; L->code[r].end = code[r].vaddr + code[r].size; }
+     L->ncode = ncode;
++    /* Preserve the original address of purely read-only constant pages. Clang
++     * emits switch tables containing offsets from the table back into .text.
++     * For this AOT build the caller checks the range against every relocation. */
++    const char *readonly_range = getenv("UNDERHAND_AOT_RODATA");
++    if (L->build && readonly_range) {
++        unsigned long long lo, hi;
++        if (sscanf(readonly_range, "%llx-%llx", &lo, &hi) == 2 && hi > lo) {
++            L->ro_lo = lo; L->ro_hi = hi;
++        }
++    }
++
+     L->stub_rx = rx + npages * PAGE; L->stub_rw = rw + npages * PAGE; L->stub_used = 16; L->stub_cap = nstub * PAGE; L->nstub = nstub;
+     /* In the JIT region the slots ride in the stub pages' writable view; a dylib has a page of its own after the stubs, because its
+      * stub pages execute and a page cannot be both executable and writable. */
+diff --git a/src/translation-layer-next/husk-tl-sdl.c b/src/translation-layer-next/husk-tl-sdl.c
+index e131d72..e68e485 100644
+--- a/src/translation-layer-next/husk-tl-sdl.c
++++ b/src/translation-layer-next/husk-tl-sdl.c
+@@ -445,6 +445,12 @@ static const tl_jhle k_hle[] = {
+     M_("com/vectorunit/VuAdHelper", "canShowPrivacyOptions", "()Z", A_false),
+     M_("com/vectorunit/VuAnalyticsHelper", "getInstance", "()Lcom/vectorunit/VuAnalyticsHelper;", H_analytics),
+     M_("com/vectorunit/VuNotificationHelper", "getInstance", "()Lcom/vectorunit/VuNotificationHelper;", H_notification),
++    M_(SDLA, "audioClose", "()V", A_void),
++    M_(SDLA, "audioOpen", "(IZZI)I", AU_open),
++    M_(SDLA, "audioInit", "(IZZI)I", AU_open),
++    M_(SDLA, "audioWriteShortBuffer", "([S)V", AU_writeShort),
++    M_(SDLA, "audioWriteByteBuffer", "([B)V", AU_writeByte),
++    M_(SDLA, "audioQuit", "()V", A_void),
+     M_(SDLAUDIO, "audioSetThreadPriority", "(ZI)V", A_void),
+     M_(SDLAUDIO, "audioOpen", "(IZZI)I", AU_open),
+     M_(SDLAUDIO, "audioInit", "(IZZI)I", AU_open),
+@@ -805,7 +811,7 @@ bool tl_sdl_start(const tl_ga_config *cfg, const char *activity_class)
+     {
+         char name[80]; const char *load[3]; int nl = 0;
+         if (S.sdl_lib[0]) { snprintf(name, sizeof(name), "%s", S.sdl_lib + 3); name[strlen(name) - 3] = 0; load[nl++] = strdup(name); }
+-        if ((!S.sdl_lib[0] || !S.sdl2) && S.main_lib[0]) { snprintf(name, sizeof(name), "%s", S.main_lib + 3); name[strlen(name) - 3] = 0; load[nl++] = strdup(name); }
++        if (S.main_lib[0] && (!S.sdl_lib[0] || !S.sdl2 || ls.main)) { snprintf(name, sizeof(name), "%s", S.main_lib + 3); name[strlen(name) - 3] = 0; load[nl++] = strdup(name); }
+         for (int i = 0; i < nl; i++) {
+             load_library(load[i]);
+             if (tl_jni_pending()) { tl_log_line("sdl: loading lib%s.so failed", load[i]); return false; }
+@@ -856,7 +862,14 @@ static void *sdl_main_thread(void *arg)
+     void (*init_main)(void *, void *) = find_native(SDLA, "nativeInitMainThread", "()V");
+     int (*run_main)(void *, void *, void *, void *, void *) = native_of(SDLA, "nativeRunMain", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/Object;)I");
+     void (*cleanup)(void *, void *) = find_native(SDLA, "nativeCleanupMainThread", "()V");
+-    if (!run_main) return NULL;
++    if (!run_main) {
++        int (*legacy_init)(void *, void *, void *) = find_native(SDLA, "nativeInit", "(Ljava/lang/Object;)I");
++        if (legacy_init) {
++            tl_log_line("sdl: launching through SDL 2 nativeInit");
++            legacy_init(env, cls, tl_jni_new_obj_array(tl_jni_class("java/lang/String"), 0));
++        }
++        return NULL;
++    }
+     if (init_main) init_main(env, cls);
+     tl_log_line("sdl: SDL_main starting");
+     /* SDLActivity.getArguments(): what the player set as the game's launch arguments, split at spaces */

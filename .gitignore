@@ -1,0 +1,8 @@
+*.apk
+*.ipa
+*.mobileprovision
+*.p12
+*.dylib
+*.so
+__pycache__/
+.DS_Store
